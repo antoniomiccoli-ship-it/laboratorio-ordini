@@ -19,6 +19,8 @@
   .schermata p { margin: 0; font-size: 14px; line-height: 1.5; opacity: .9; max-width: 320px; }
   .schermata button, .schermata a { background: #fff; color: #7a3e1d; border: 0; border-radius: 10px; padding: 13px 22px;
     font-size: 15px; font-weight: 600; font-family: inherit; text-decoration: none; cursor: pointer; }
+  .schermata button.secondario { background: transparent; color: #fff; border: 1px solid rgba(255,255,255,.5); }
+  .schermata .nota { font-size: 12px; opacity: .75; }
   .nascosto { display: none !important; }
 </style>
 </head>
@@ -34,6 +36,23 @@
   <img src="icona-192.png" alt="">
   <h1>Laboratorio Ordini</h1>
   <p id="avvioTesto">Apertura in corso...</p>
+</div>
+
+<div class="schermata nascosto" id="proponiImpronta">
+  <img src="icona-192.png" alt="">
+  <h1>Vuoi lo sblocco con l'impronta?</h1>
+  <p>Chi prende il telefono (o il PC) gia' sbloccato non potra' aprire gli ordini senza la tua impronta o il tuo volto.
+     Sul PC vale Windows Hello. La scelta resta su questo dispositivo e si cambia dalle Impostazioni.</p>
+  <button onclick="attivaImpronta()">Attiva</button>
+  <button class="secondario" onclick="rinunciaImpronta()">Non adesso</button>
+</div>
+
+<div class="schermata nascosto" id="sblocco">
+  <img src="icona-192.png" alt="">
+  <h1>Laboratorio Ordini</h1>
+  <p id="sbloccoTesto">Usa l'impronta per aprire gli ordini.</p>
+  <button onclick="sblocca()">Sblocca</button>
+  <p class="nota">Se cambi telefono o l'impronta non funziona piu', reinstalla l'app: ripartira' senza chiederla.</p>
 </div>
 
 <div class="schermata nascosto" id="problema">
@@ -167,13 +186,103 @@ window.addEventListener('message', function (e) {
   if (!d || d.app !== 'ordini' || !d.azione) return;
   finestraApp = e.source;
   if (d.azione === 'pronto') {
+    statoImpronta().then(function (st) { aApp(st); });
     consegnaCondivisioni();
     if (daAprire) { aApp({ tipo: 'apri', ordineId: daAprire }); daAprire = ''; }
   }
   if (d.azione === 'notifiche') preparaNotifiche().then(function (s) { aApp({ tipo: 'sottoscrizione', sottoscrizione: s }); });
   if (d.azione === 'condivisioneRicevuta' && d.chiave) dimenticaCondivisione(d.chiave);
   if (d.azione === 'scarica' && d.base64) scarica(d.nome, d.mime, d.base64);
+  if (d.azione === 'impronta') {
+    var fatto = d.attiva ? registraImpronta() : Promise.resolve(disattivaImpronta());
+    fatto.then(function (ok) {
+      statoImpronta().then(function (st) { st.esito = ok ? 'ok' : 'errore'; aApp(st); });
+    });
+  }
 });
+
+/* -------------------------------- Impronta --------------------------------
+   Non e' una cassaforte: la chiave vera resta il codice personale. Impedisce
+   che chi ha in mano il dispositivo gia' sbloccato apra gli ordini con un
+   tocco. Sta qui e non nell'app perche' l'iframe di Apps Script non concede
+   WebAuthn (publickey-credentials-*). L'iframe resta senza indirizzo finche'
+   non si passa: l'app non viene proprio caricata.
+   Stessa origine della Sala Feste: chiavi sempre con il prefisso labordini.
+--------------------------------------------------------------------------- */
+var CHIAVE_IMPRONTA = 'labordini.impronta', CHIAVE_RINUNCIA = 'labordini.senzaImpronta';
+
+function leggi(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+function scrivi(k, v) { try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch (e) {} }
+function casuale(n) { var b = new Uint8Array(n); crypto.getRandomValues(b); return b; }
+
+function impDisponibile() {
+  if (!window.PublicKeyCredential || !PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable) return Promise.resolve(false);
+  return PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable().catch(function () { return false; });
+}
+
+function statoImpronta() {
+  return impDisponibile().then(function (si) { return { tipo: 'impronta', disponibile: si, attiva: !!leggi(CHIAVE_IMPRONTA) }; });
+}
+
+/** Risolve true se la credenziale e' stata creata. */
+function registraImpronta() {
+  return navigator.credentials.create({
+    publicKey: {
+      challenge: casuale(32),
+      rp: { name: 'Laboratorio Ordini' },
+      user: { id: casuale(16), name: 'laboratorio-ordini', displayName: 'Laboratorio Ordini' },
+      pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+      authenticatorSelection: { authenticatorAttachment: 'platform', userVerification: 'required', residentKey: 'discouraged' },
+      timeout: 60000,
+      attestation: 'none'
+    }
+  }).then(function (cred) {
+    scrivi(CHIAVE_IMPRONTA, aBase64url(cred.rawId));
+    scrivi(CHIAVE_RINUNCIA, null);
+    return true;
+  }).catch(function () { return false; });
+}
+
+function disattivaImpronta() {
+  scrivi(CHIAVE_IMPRONTA, null);
+  scrivi(CHIAVE_RINUNCIA, 'si');
+  return true;
+}
+
+function schermata(id) {
+  ['avvio', 'proponiImpronta', 'sblocco', 'problema', 'daConfigurare'].forEach(function (x) {
+    document.getElementById(x).classList.toggle('nascosto', x !== id);
+  });
+}
+
+function attivaImpronta() {
+  registraImpronta().then(function (ok) {
+    if (!ok) scrivi(CHIAVE_RINUNCIA, 'si');   // rifiutata o non riuscita: si entra lo stesso
+    apriApp();
+  });
+}
+
+function rinunciaImpronta() { scrivi(CHIAVE_RINUNCIA, 'si'); apriApp(); }
+
+function sblocca() {
+  var id = leggi(CHIAVE_IMPRONTA);
+  if (!id) { apriApp(); return; }
+  navigator.credentials.get({
+    publicKey: {
+      challenge: casuale(32),
+      allowCredentials: [{ type: 'public-key', id: daBase64url(id) }],
+      userVerification: 'required',
+      timeout: 60000
+    }
+  }).then(function () { apriApp(); })
+    .catch(function () { document.getElementById('sbloccoTesto').textContent = 'Non ti ho riconosciuto. Prova di nuovo.'; });
+}
+
+function guardia() {
+  if (leggi(CHIAVE_IMPRONTA)) { schermata('sblocco'); sblocca(); return; }
+  if (leggi(CHIAVE_RINUNCIA)) { apriApp(); return; }
+  impDisponibile().then(function (si) { if (si) schermata('proponiImpronta'); else apriApp(); });
+}
 
 // Notifica toccata con l'app gia' aperta: il service worker avvisa qui.
 if ('serviceWorker' in navigator) {
@@ -195,20 +304,26 @@ if ('serviceWorker' in navigator) {
   // L'indirizzo resta pulito: un ricaricamento non deve riproporre la condivisione.
   if (location.search) history.replaceState(null, '', location.pathname);
 
-  var aperta = false;
+  var aperta = false, avviata = false;
   iframe.addEventListener('load', function () {
+    if (!iframe.src) return;
     aperta = true;
     iframe.classList.remove('nascosto');
-    document.getElementById('avvio').classList.add('nascosto');
+    schermata('');
   });
-  setTimeout(function () {
-    if (aperta) return;
-    document.getElementById('avvio').classList.add('nascosto');
-    document.getElementById('problema').classList.remove('nascosto');
-  }, 20000);
-  iframe.src = urlApp();
+  window.apriApp = function () {
+    if (avviata) return;
+    avviata = true;
+    schermata('avvio');
+    setTimeout(function () {
+      if (aperta) return;
+      schermata('problema');
+    }, 20000);
+    iframe.src = urlApp();
+  };
 
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(function () {});
+  guardia();
 })();
 </script>
 </body>
